@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+import argparse
+import getpass
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import transport as t
+import vault as v
+
+
+def master(db, use_keychain=False, save=False):
+    if use_keychain or save:
+        from keyring.backends.macOS import Keyring
+        ring = Keyring()
+        account = db.execute("SELECT salt FROM master").fetchone()[0].hex()
+        if use_keychain:
+            return bytes.fromhex(ring.get_password("BrainKey.v1", account))
+    key = v.unlock(db, getpass.getpass("복구 암호 > "))
+    if save:
+        ring.set_password("BrainKey.v1", account, key.hex())
+    return key
+
+
+def main():
+    os.umask(0o077)
+    p = argparse.ArgumentParser(allow_abbrev=False)
+    p.add_argument("--home", type=Path, default=Path.home()/".brain-key")
+    s = p.add_subparsers(dest="cmd", required=True)
+    for cmd in "init keychain list expiry audit devices add rotate revoke enroll grant deny disable backup serve identity run".split():
+        q = s.add_parser(cmd)
+        if cmd in ("enroll", "grant", "deny", "disable"):
+            q.add_argument("device")
+        if cmd in ("enroll", "backup"):
+            q.add_argument("file", type=Path)
+        if cmd in ("add", "rotate", "grant", "deny", "revoke"):
+            q.add_argument("name", type=v.label)
+        if cmd in ("add", "rotate"):
+            q.add_argument("--expiry", default="", help="YYYY-MM-DD, first invalid day")
+        if cmd in ("serve", "add", "rotate"):
+            q.add_argument("--keychain", action="store_true")
+        if cmd in ("serve", "identity", "run"):
+            q.add_argument("--host", required=cmd != "identity")
+        if cmd in ("serve", "run"):
+            q.add_argument("--port", type=int, default=8743)
+        if cmd == "run":
+            q.add_argument("--key", required=True, action="append", type=v.label)
+            q.add_argument("program", nargs=argparse.REMAINDER)
+    a = p.parse_args()
+    root = a.home.absolute()
+    v.private_dir(root)
+    path = root / "vault.db"
+    cmd = a.cmd
+    if cmd == "identity":
+        print(t.identity(root, a.host))
+        return
+    if cmd == "run":
+        v.require(len(a.program) >= 2 and a.program[0] == "--")
+        values = t.request(root, a.host, a.port, a.key)
+        env = {k: os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR","SystemRoot","USERPROFILE") if k in os.environ}
+        return subprocess.run(a.program[1:], env={**env, **values}).returncode
+    if cmd == "init":
+        password = getpass.getpass("새 복구 암호 (16자 이상) > ")
+        v.require(password == getpass.getpass("재입력 > "))
+        v.init(path, password)
+        return
+    db = v.connect(path)
+    if cmd == "keychain":
+        master(db, save=True)
+    elif cmd in ("list", "expiry", "devices", "audit"):
+        query = {"list":"SELECT name,expiry FROM items ORDER BY name",
+                 "expiry":"SELECT name,expiry FROM items WHERE expiry!='' ORDER BY expiry",
+                 "devices":"SELECT id,active,fp,group_concat(name) FROM devices LEFT JOIN grants USING(id) GROUP BY id",
+                 "audit":"SELECT * FROM audit ORDER BY rowid DESC LIMIT 100"}[cmd]
+        for row in db.execute(query):
+            print(*row)
+    elif cmd in ("add", "rotate"):
+        key = master(db, a.keychain)
+        v.put(db, key, a.name, getpass.getpass("값 > "), a.expiry, cmd == "rotate")
+    elif cmd == "enroll":
+        v.enroll(db, a.device, a.file.read_bytes())
+    elif cmd == "backup":
+        v.backup(db, a.file.absolute())
+    elif cmd == "serve":
+        with t.server(root, path, db, master(db, a.keychain), a.host, a.port) as srv:
+            print("ready", flush=True)
+            srv.serve_forever()
+    else:
+        v.change(db, cmd, getattr(a,"device",""), getattr(a,"name",""))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception:
+        sys.exit("실패 · 경로, 입력 형식, 인증서, 복구 암호, 만료 및 접근 권한을 확인하세요.")

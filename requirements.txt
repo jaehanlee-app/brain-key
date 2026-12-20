@@ -1,0 +1,2 @@
+cryptography==51.0.1
+keyring==25.7.0; sys_platform == "darwin"

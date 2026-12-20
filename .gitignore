@@ -1,0 +1,10 @@
+# Only explicitly reviewed source files belong in this repository.
+/*
+!/.gitignore
+!/README.md
+!/bk
+!/brain-key
+!/requirements.txt
+!/test_brain.py
+!/transport.py
+!/vault.py
